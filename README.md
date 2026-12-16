@@ -457,6 +457,358 @@ jobs:
 ---
 
 ### Ishga tushirish
+Avvalgi Express loyihasiga **`bcryptjs`** (parollarni xeshlash va tekshirish) hamda **`jsonwebtoken`** (JWT token yaratish va tekshirish) yordamida haqiqiy autentifikatsiya hamda uning **Jest + Supertest** testlarini qo‘shamiz.
+
+### 1. Paketlarni o‘rnatish
+
+```bash
+npm install jsonwebtoken bcryptjs
+
+```
+
+---
+
+### 2. Foydalanuvchilar qatlami (`src/data/users.repo.js`)
+
+Parollar xom matn (plain text) ko‘rinishida emas, balki `bcryptjs` orqali xeshlangan holda saqlanadi.
+
+```javascript
+const bcrypt = require('bcryptjs');
+
+// Boshlang'ich test foydalanuvchisi (parol: "secret123")
+const users = [
+  {
+    id: 'user-1',
+    email: 'ali@example.com',
+    passwordHash: bcrypt.hashSync('secret123', 10)
+  }
+];
+
+async function findUserByEmail(email) {
+  return users.find((u) => u.email === email.toLowerCase()) || null;
+}
+
+async function createUser({ email, password }) {
+  const normalizedEmail = email.toLowerCase();
+  const existing = await findUserByEmail(normalizedEmail);
+  if (existing) {
+    return null;
+  }
+
+  const passwordHash = await bcrypt.hash(password, 10);
+  const newUser = {
+    id: `user-${users.length + 1}`,
+    email: normalizedEmail,
+    passwordHash
+  };
+  users.push(newUser);
+  return { id: newUser.id, email: newUser.email };
+}
+
+module.exports = {
+  findUserByEmail,
+  createUser
+};
+
+```
+
+---
+
+### 3. JWT Auth Middleware (`src/middleware/auth.middleware.js`)
+
+Endi `Bearer <token>` ichidagi satr oddiy ID emas, balki `jwt.verify()` orqali tekshiriladigan imzolangan JWT hisoblanadi.
+
+```javascript
+const jwt = require('jsonwebtoken');
+
+const JWT_SECRET = process.env.JWT_SECRET || 'dev-jwt-secret-key';
+
+function authMiddleware(req, res, next) {
+  const authHeader = req.headers.authorization;
+
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'Token taqdim etilmagan' });
+  }
+
+  const token = authHeader.split(' ')[1];
+
+  try {
+    const payload = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] });
+    req.user = { id: payload.sub, email: payload.email };
+    return next();
+  } catch (err) {
+    return res.status(401).json({ error: 'Yaroqsiz yoki muddati o‘tgan token' });
+  }
+}
+
+module.exports = authMiddleware;
+
+```
+
+---
+
+### 4. Auth Router va `src/app.js` yangilanishi
+
+**`src/routes/auth.routes.js`** — ro‘yxatdan o‘tish (`POST /api/auth/register`) va tizimga kirish (`POST /api/auth/login`):
+
+```javascript
+const express = require('express');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const usersRepo = require('../data/users.repo');
+
+const router = express.Router();
+const JWT_SECRET = process.env.JWT_SECRET || 'dev-jwt-secret-key';
+
+router.post('/register', async (req, res, next) => {
+  try {
+    const { email, password } = req.body;
+
+    if (!email || !password || String(password).length < 6) {
+      return res.status(400).json({ error: 'Email va kamida 6 belgili parol kiriting' });
+    }
+
+    const createdUser = await usersRepo.createUser({ email, password });
+    if (!createdUser) {
+      return res.status(409).json({ error: 'Bu email allaqachon ro‘yxatdan o‘tgan' });
+    }
+
+    return res.status(201).json(createdUser);
+  } catch (err) {
+    return next(err);
+  }
+});
+
+router.post('/login', async (req, res, next) => {
+  try {
+    const { email, password } = req.body;
+
+    if (!email || !password) {
+      return res.status(400).json({ error: 'Email va parol majburiy' });
+    }
+
+    const user = await usersRepo.findUserByEmail(email);
+    if (!user) {
+      return res.status(401).json({ error: 'Email yoki parol noto‘g‘ri' });
+    }
+
+    const isPasswordValid = await bcrypt.compare(password, user.passwordHash);
+    if (!isPasswordValid) {
+      return res.status(401).json({ error: 'Email yoki parol noto‘g‘ri' });
+    }
+
+    const token = jwt.sign(
+      { sub: user.id, email: user.email },
+      JWT_SECRET,
+      { algorithm: 'HS256', expiresIn: '1h' }
+    );
+
+    return res.status(200).json({ token });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+module.exports = router;
+
+```
+
+**`src/app.js`** — `/api/auth` route'ini ulaymiz (avvalgi `/api/tasks` va `src/server.js` tuzilmasi saqlanib qoladi):
+
+```javascript
+const express = require('express');
+const authRoutes = require('./routes/auth.routes');
+const tasksRepo = require('./data/tasks.repo');
+const authMiddleware = require('./middleware/auth.middleware');
+const { validateTaskInput } = require('./utils/validator');
+
+const app = express();
+app.use(express.json());
+
+app.use('/api/auth', authRoutes);
+
+app.get('/api/tasks', async (req, res, next) => {
+  try {
+    const tasks = await tasksRepo.getAllTasks();
+    res.status(200).json(tasks);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/tasks/:id', async (req, res, next) => {
+  try {
+    const task = await tasksRepo.getTaskById(req.params.id);
+    if (!task) {
+      return res.status(404).json({ error: 'Vazifa topilmadi' });
+    }
+    res.status(200).json(task);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/tasks', authMiddleware, async (req, res, next) => {
+  try {
+    const { title, priority } = req.body;
+    const validation = validateTaskInput(title, priority);
+
+    if (!validation.valid) {
+      return res.status(400).json({ error: validation.message });
+    }
+
+    const created = await tasksRepo.createTask({
+      title,
+      priority,
+      ownerId: req.user.id
+    });
+
+    res.status(201).json(created);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete('/api/tasks/:id', authMiddleware, async (req, res, next) => {
+  try {
+    const task = await tasksRepo.getTaskById(req.params.id);
+    if (!task) {
+      return res.status(404).json({ error: 'Vazifa topilmadi' });
+    }
+
+    if (task.ownerId !== req.user.id) {
+      return res.status(403).json({ error: 'Boshqa foydalanuvchi yozuvini o‘chirish taqiqlangan' });
+    }
+
+    await tasksRepo.deleteTask(req.params.id);
+    res.status(204).send();
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.use((err, req, res, next) => {
+  res.status(500).json({ error: 'Serverda ichki xatolik yuz berdi' });
+});
+
+module.exports = app;
+
+```
+
+---
+
+### 5. Autentifikatsiya va himoyalangan route testlari (`tests/auth.routes.test.js`)
+
+Bu test faylida `bcryptjs` parol xeshlash/tekshirish, `POST /api/auth/register` va `POST /api/auth/login` orqali real JWT olish, noto‘g‘ri/soxta token bilan `401` olish hamda boshqa foydalanuvchi tokeni bilan `DELETE /api/tasks/:id` da `403` olish tekshiriladi.
+
+```javascript
+const request = require('supertest');
+const jwt = require('jsonwebtoken');
+const app = require('../src/app');
+const tasksRepo = require('../src/data/tasks.repo');
+
+jest.mock('../src/data/tasks.repo');
+
+const JWT_SECRET = process.env.JWT_SECRET || 'dev-jwt-secret-key';
+
+describe('JWT va bcryptjs autentifikatsiya testlari', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  test('POST /api/auth/register — yangi foydalanuvchini 201 bilan yaratadi', async () => {
+    const res = await request(app)
+      .post('/api/auth/register')
+      .send({ email: 'newuser@example.com', password: 'password123' });
+
+    expect(res.status).toBe(201);
+    expect(res.body).toMatchObject({ email: 'newuser@example.com' });
+    expect(res.body.id).toBeDefined();
+    expect(res.body.passwordHash).toBeUndefined();
+  });
+
+  test('POST /api/auth/login — to‘g‘ri ma’lumot bilan JWT token qaytaradi', async () => {
+    const res = await request(app)
+      .post('/api/auth/login')
+      .send({ email: 'ali@example.com', password: 'secret123' });
+
+    expect(res.status).toBe(200);
+    expect(typeof res.body.token).toBe('string');
+
+    const decoded = jwt.verify(res.body.token, JWT_SECRET);
+    expect(decoded.sub).toBe('user-1');
+  });
+
+  test('POST /api/auth/login — noto‘g‘ri parol bilan 401 qaytaradi', async () => {
+    const res = await request(app)
+      .post('/api/auth/login')
+      .send({ email: 'ali@example.com', password: 'wrongpassword' });
+
+    expect(res.status).toBe(401);
+  });
+
+  test('Yaroqli JWT bilan POST /api/tasks 201 qaytaradi', async () => {
+    const loginRes = await request(app)
+      .post('/api/auth/login')
+      .send({ email: 'ali@example.com', password: 'secret123' });
+
+    const token = loginRes.body.token;
+    const mockCreated = {
+      id: '101',
+      title: 'JWT bilan vazifa',
+      priority: 'high',
+      ownerId: 'user-1'
+    };
+    tasksRepo.createTask.mockResolvedValue(mockCreated);
+
+    const res = await request(app)
+      .post('/api/tasks')
+      .set('Authorization', `Bearer ${token}`)
+      .send({ title: 'JWT bilan vazifa', priority: 'high' });
+
+    expect(res.status).toBe(201);
+    expect(res.body).toEqual(mockCreated);
+  });
+
+  test('Boshqa foydalanuvchi JWT tokeni bilan begona vazifani o‘chirish 403 qaytaradi', async () => {
+    const otherUserToken = jwt.sign(
+      { sub: 'user-999', email: 'other@example.com' },
+      JWT_SECRET,
+      { algorithm: 'HS256', expiresIn: '1h' }
+    );
+
+    tasksRepo.getTaskById.mockResolvedValue({
+      id: '1',
+      title: 'user-1 vazifasi',
+      ownerId: 'user-1'
+    });
+
+    const res = await request(app)
+      .delete('/api/tasks/1')
+      .set('Authorization', `Bearer ${otherUserToken}`);
+
+    expect(res.status).toBe(403);
+    expect(tasksRepo.deleteTask).not.toHaveBeenCalled();
+  });
+});
+
+```
+
+---
+
+### 6. CI (`package.json` va `.github/workflows/test.yml`)
+
+GitHub Actions ichida `JWT_SECRET` ni muhit o‘zgaruvchisi (`env`) sifatida berish xavfsizlik jihatidan yaxshi amaliyot hisoblanadi:
+
+```yaml
+      - name: Testlar va coverage chegarasini tekshirish
+        env:
+          JWT_SECRET: ci-test-secret-key
+        run: npm run test:coverage
+
+```
+
+`npm run test:coverage` buyrug‘ini ishga tushirganingizda yangi `src/routes/auth.routes.js`, `src/data/users.repo.js` va yangilangan `src/middleware/auth.middleware.js` fayllari ham **80%** coverage talabiga muvofiq tekshiriladi.
 
 1. Paketlarni o‘rnating: `npm install`
 2. Testlarni qamrov (coverage) bilan tekshiring: `npm run test:coverage`
